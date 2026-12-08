@@ -19,6 +19,13 @@ jobs:
 
       - uses: gradle/actions/setup-gradle@v4
 
+      - name: Show available GeckoView versions
+        run: |
+          for a in geckoview geckoview-nightly; do
+            echo "== $a"; curl -s https://maven.mozilla.org/maven2/org/mozilla/geckoview/$a/maven-metadata.xml \
+              | grep -o '<version>[0-9]*\.[0-9]*' | sed 's/<version>//' | sort -t. -k1,1n -u | tr '\n' ' '; echo
+          done
+
       - name: Unit tests
         run: ./gradlew --no-daemon testStableDebugUnitTest
 

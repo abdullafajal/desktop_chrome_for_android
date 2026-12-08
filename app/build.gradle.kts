@@ -4,11 +4,12 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
-val geckoviewVersion: String = providers.gradleProperty("geckoviewVersion").getOrElse("+")
+val geckoviewVersion: String = providers.gradleProperty("geckoviewVersion").getOrElse("140.+")
+val geckoviewNightlyVersion: String = providers.gradleProperty("geckoviewNightlyVersion").getOrElse("140.+")
 
 android {
     namespace = "dev.deskbrowser.app"
-    compileSdk = 35
+    compileSdk = 36
 
     defaultConfig {
         applicationId = "dev.deskbrowser.app"
@@ -72,7 +73,7 @@ android {
 
 dependencies {
     "stableImplementation"("org.mozilla.geckoview:geckoview:$geckoviewVersion")
-    "nightlyImplementation"("org.mozilla.geckoview:geckoview-nightly:$geckoviewVersion")
+    "nightlyImplementation"("org.mozilla.geckoview:geckoview-nightly:$geckoviewNightlyVersion")
 
     val composeBom = platform("androidx.compose:compose-bom:2024.12.01")
     implementation(composeBom)
