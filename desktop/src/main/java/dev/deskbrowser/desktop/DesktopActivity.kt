@@ -206,7 +206,8 @@ class DesktopActivity : Activity() {
         desktop = view
         root.addView(view, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         root.addView(buildKeyBar())
-        root.addView(buildKeyboardButton())
+        root.addView(buildControls())
+        setTouchpad(prefs.getBoolean("touchpad", false), hint = false)
         showOverlay("Starting Chrome…", busy = true)
         view.addOnLayoutChangeListener { _, l, t, r, b, ol, ot, orr, ob ->
             if (r - l != orr - ol || b - t != ob - ot) onDesktopResized()
@@ -380,22 +381,103 @@ class DesktopActivity : Activity() {
 
     // ============================================================== keyboard
 
-    private fun buildKeyboardButton(): View {
-        val size = dp(44f).toInt()
-        return ImageView(this).apply {
-            setImageResource(R.drawable.ic_keyboard)
-            scaleType = ImageView.ScaleType.CENTER
+    private val prefs by lazy { getSharedPreferences("desk", MODE_PRIVATE) }
+    private var modeButton: ImageView? = null
+
+    /**
+     * Two small floating buttons (touch/touchpad mode, keyboard) in one pill. Drag the
+     * pill to move it anywhere, so it never covers what you need to tap.
+     */
+    private fun buildControls(): View {
+        val size = dp(42f).toInt()
+        val pill = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
             background = GradientDrawable().apply {
-                shape = GradientDrawable.OVAL
-                setColor(0x99202124.toInt())
+                cornerRadius = dp(21f)
+                setColor(0xB3202124.toInt())
             }
-            alpha = 0.8f
-            contentDescription = "Keyboard"
-            setOnClickListener { toggleKeyboard() }
-            layoutParams = FrameLayout.LayoutParams(size, size, Gravity.BOTTOM or Gravity.END).apply {
-                setMargins(0, 0, dp(12f).toInt(), dp(12f).toInt())
+            elevation = dp(4f)
+        }
+        fun button(icon: Int, label: String, onTap: () -> Unit) = ImageView(this).apply {
+            setImageResource(icon)
+            scaleType = ImageView.ScaleType.CENTER
+            contentDescription = label
+            pill.addView(this, LinearLayout.LayoutParams(size, size))
+            dragToMove(this, pill, onTap)
+        }
+        modeButton = button(R.drawable.ic_touch, "Touch or touchpad") { setTouchpad(!(desktop?.touchpad ?: false), hint = true) }
+        keyboardButton = button(R.drawable.ic_keyboard, "Keyboard") { toggleKeyboard() }
+        pill.layoutParams = FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.START,
+        )
+        pill.alpha = 0.85f
+        root.post { placeControls(pill) }
+        root.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> placeControls(pill) }
+        controls = pill
+        return pill
+    }
+
+    private var controls: View? = null
+    private var controlsLift = 0f
+
+    private fun placeControls(pill: View) {
+        val maxX = (root.width - pill.width).coerceAtLeast(0).toFloat()
+        val maxY = (root.height - pill.height).coerceAtLeast(0).toFloat()
+        pill.translationX = prefs.getFloat("controls_x", 1f) * maxX
+        val y = prefs.getFloat("controls_y", 0.92f) * maxY
+        // Keep it above the on-screen keyboard.
+        pill.translationY = minOf(y, (maxY - controlsLift).coerceAtLeast(0f))
+    }
+
+    private fun dragToMove(handle: View, pill: View, onTap: () -> Unit) {
+        val slop = android.view.ViewConfiguration.get(this).scaledTouchSlop
+        var startX = 0f; var startY = 0f; var baseX = 0f; var baseY = 0f; var dragging = false
+        handle.setOnTouchListener { v, e ->
+            when (e.actionMasked) {
+                android.view.MotionEvent.ACTION_DOWN -> {
+                    startX = e.rawX; startY = e.rawY; baseX = pill.translationX; baseY = pill.translationY
+                    dragging = false
+                    pill.animate().alpha(1f).setDuration(100).start()
+                }
+                android.view.MotionEvent.ACTION_MOVE -> {
+                    val dx = e.rawX - startX; val dy = e.rawY - startY
+                    if (!dragging && kotlin.math.hypot(dx, dy) > slop) dragging = true
+                    if (dragging) {
+                        pill.translationX = (baseX + dx).coerceIn(0f, (root.width - pill.width).toFloat())
+                        pill.translationY = (baseY + dy).coerceIn(0f, (root.height - pill.height).toFloat())
+                    }
+                }
+                android.view.MotionEvent.ACTION_UP -> {
+                    pill.animate().alpha(0.85f).setDuration(200).start()
+                    if (dragging) {
+                        val maxX = (root.width - pill.width).coerceAtLeast(1)
+                        val maxY = (root.height - pill.height).coerceAtLeast(1)
+                        prefs.edit()
+                            .putFloat("controls_x", pill.translationX / maxX)
+                            .putFloat("controls_y", pill.translationY / maxY)
+                            .apply()
+                    } else {
+                        v.performHapticFeedback(android.view.HapticFeedbackConstants.VIRTUAL_KEY)
+                        onTap()
+                    }
+                }
+                android.view.MotionEvent.ACTION_CANCEL -> pill.animate().alpha(0.85f).setDuration(200).start()
             }
-            keyboardButton = this
+            true
+        }
+    }
+
+    private fun setTouchpad(on: Boolean, hint: Boolean) {
+        desktop?.touchpad = on
+        prefs.edit().putBoolean("touchpad", on).apply()
+        modeButton?.setImageResource(if (on) R.drawable.ic_touchpad else R.drawable.ic_touch)
+        if (hint) {
+            android.widget.Toast.makeText(
+                this,
+                if (on) "Touchpad: move a finger to move the pointer, tap to click, two fingers to scroll or right-click"
+                else "Touch: tap where you want to click",
+                android.widget.Toast.LENGTH_LONG,
+            ).show()
         }
     }
 
@@ -472,8 +554,6 @@ class DesktopActivity : Activity() {
     }
 
     private fun onInsets(insets: WindowInsetsCompat) {
-        val cut = insets.getInsets(WindowInsetsCompat.Type.displayCutout())
-        root.setPadding(cut.left, cut.top, cut.right, 0)
         val ime = insets.getInsets(WindowInsetsCompat.Type.ime()).bottom
         val visible = insets.isVisible(WindowInsetsCompat.Type.ime()) && ime > 0
         imeVisible = visible
@@ -482,7 +562,8 @@ class DesktopActivity : Activity() {
             visibility = if (visible) View.VISIBLE else View.GONE
             translationY = -ime.toFloat()
         }
-        keyboardButton?.translationY = if (visible) -(ime + barH).toFloat() else 0f
+        controlsLift = if (visible) (ime + barH).toFloat() else 0f
+        controls?.let { placeControls(it) }
         desktop?.setKeyboardInset(if (visible) ime + barH else 0)
     }
 

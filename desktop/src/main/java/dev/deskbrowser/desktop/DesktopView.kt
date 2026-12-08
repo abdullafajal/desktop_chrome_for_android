@@ -21,6 +21,7 @@ import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
 import dev.deskbrowser.desktop.core.Keysyms
 import dev.deskbrowser.desktop.core.RfbClient
+import java.nio.ByteBuffer
 import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.max
@@ -51,7 +52,8 @@ class DesktopView(context: Context) : View(context) {
 
     private var bitmap: Bitmap? = null
     private val paint = Paint(Paint.FILTER_BITMAP_FLAG)
-    private var scale = 1f
+    private var fbSx = 1f
+    private var fbSy = 1f
     private var panY = 0f
     private var keyboardInset = 0
     private var sawPicture = false
@@ -91,9 +93,7 @@ class DesktopView(context: Context) : View(context) {
 
     private fun copyFrame() {
         val c = client
-        val x0: Int; val y0: Int; val x1: Int; val y1: Int; val full: Boolean
         synchronized(dirtyLock) {
-            x0 = dirtyX0; y0 = dirtyY0; x1 = dirtyX1; y1 = dirtyY1; full = needsFullCopy
             dirtyX0 = Int.MAX_VALUE; dirtyY0 = Int.MAX_VALUE; dirtyX1 = 0; dirtyY1 = 0
             needsFullCopy = false
             framePosted = false
@@ -101,22 +101,15 @@ class DesktopView(context: Context) : View(context) {
         if (c == null) return
         synchronized(c.lock) {
             val w = c.width; val h = c.height
-            if (w <= 0 || h <= 0) return
+            if (w <= 0 || h <= 0 || c.pixels.size < w * h * 4) return
             var bmp = bitmap
-            var copyAll = full
             if (bmp == null || bmp.width != w || bmp.height != h) {
                 bmp?.recycle()
                 bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
                 bitmap = bmp
-                copyAll = true
             }
-            if (copyAll) {
-                bmp.setPixels(c.pixels, 0, w, 0, 0, w, h)
-            } else if (x1 > x0 && y1 > y0) {
-                val cx0 = x0.coerceIn(0, w); val cy0 = y0.coerceIn(0, h)
-                val cx1 = x1.coerceIn(0, w); val cy1 = y1.coerceIn(0, h)
-                if (cx1 > cx0 && cy1 > cy0) bmp.setPixels(c.pixels, cy0 * w + cx0, w, cx0, cy0, cx1 - cx0, cy1 - cy0)
-            }
+            // The framebuffer is already in the bitmap's memory layout: one fast copy.
+            bmp.copyPixelsFromBuffer(ByteBuffer.wrap(c.pixels, 0, w * h * 4))
             if (!sawPicture && looksLikeAPage(c.pixels, w, h)) {
                 sawPicture = true
                 onFirstPicture?.invoke()
@@ -126,13 +119,14 @@ class DesktopView(context: Context) : View(context) {
     }
 
     /** The browser window has many colours; an empty X screen has one or two. */
-    private fun looksLikeAPage(px: IntArray, w: Int, h: Int): Boolean {
+    private fun looksLikeAPage(px: ByteArray, w: Int, h: Int): Boolean {
         val seen = HashSet<Int>()
         var y = 0
         while (y < h) {
             var x = 0
             while (x < w) {
-                seen += px[y * w + x]
+                val i = (y * w + x) * 4
+                seen += ((px[i].toInt() and 0xFF) shl 16) or ((px[i + 1].toInt() and 0xFF) shl 8) or (px[i + 2].toInt() and 0xFF)
                 if (seen.size > 12) return true
                 x += 37
             }
@@ -148,10 +142,12 @@ class DesktopView(context: Context) : View(context) {
     override fun onDraw(canvas: Canvas) {
         canvas.drawColor(Color.BLACK)
         val bmp = bitmap ?: return
-        scale = min(width.toFloat() / bmp.width, height.toFloat() / bmp.height)
+        // The desktop is sized to the view, so this fills the screen (no bars).
+        fbSx = width.toFloat() / bmp.width
+        fbSy = height.toFloat() / bmp.height
         canvas.save()
         canvas.translate(0f, -panY)
-        canvas.scale(scale, scale)
+        canvas.scale(fbSx, fbSy)
         canvas.drawBitmap(bmp, 0f, 0f, paint)
         canvas.restore()
     }
@@ -171,8 +167,8 @@ class DesktopView(context: Context) : View(context) {
         invalidate()
     }
 
-    private fun fbX(x: Float) = (x / scale).toInt()
-    private fun fbY(y: Float) = ((y + panY) / scale).toInt()
+    private fun fbX(x: Float) = (x / fbSx).toInt()
+    private fun fbY(y: Float) = ((y + panY) / fbSy).toInt()
 
     // ------------------------------------------------------------ touch
 
@@ -222,6 +218,7 @@ class DesktopView(context: Context) : View(context) {
     override fun onTouchEvent(e: MotionEvent): Boolean {
         if (e.isFromSource(InputDevice.SOURCE_MOUSE)) return mouseEvent(e)
         val c = client ?: return true
+        if (touchpad) return touchpadEvent(c, e)
         scaleDetector.onTouchEvent(e)
         if (velocity == null) velocity = VelocityTracker.obtain()
         velocity?.addMovement(e)
@@ -295,6 +292,7 @@ class DesktopView(context: Context) : View(context) {
     private fun click(x: Float, y: Float, button: Int) {
         val c = client ?: return
         val fx = fbX(x); val fy = fbY(y)
+        cursorX = fx.toFloat(); cursorY = fy.toFloat()
         c.pointer(fx, fy, 0)
         c.pointer(fx, fy, button)
         c.pointer(fx, fy, 0)
@@ -351,6 +349,130 @@ class DesktopView(context: Context) : View(context) {
         Choreographer.getInstance().removeFrameCallback(flingFrame)
     }
 
+    // ------------------------------------------------------------ touchpad mode
+
+    /**
+     * Touchpad mode, like a laptop trackpad, for precise pointing:
+     * move a finger = move the pointer · tap = click · double-tap and drag = drag /
+     * select · two-finger tap = right click · two-finger drag = scroll.
+     */
+    var touchpad = false
+        set(value) {
+            field = value
+            mode = Mode.NONE
+            removeCallbacks(longPress)
+            if (value) {
+                val c = client
+                if (c != null && cursorX < 0) { cursorX = c.width / 2f; cursorY = c.height / 2f }
+                c?.pointer(cursorX.toInt(), cursorY.toInt(), 0)
+            }
+        }
+
+    private var cursorX = -1f
+    private var cursorY = -1f
+    private var tpDownTime = 0L
+    private var tpMoved = false
+    private var tpFingers = 0
+
+    private fun touchpadEvent(c: RfbClient, e: MotionEvent): Boolean {
+        if (cursorX < 0) { cursorX = c.width / 2f; cursorY = c.height / 2f }
+        if (velocity == null) velocity = VelocityTracker.obtain()
+        velocity?.addMovement(e)
+        val n = e.pointerCount
+        // Midpoint of the fingers, so a second finger doesn't make the pointer jump.
+        var mx = 0f; var my = 0f
+        for (i in 0 until n) { if (e.actionMasked == MotionEvent.ACTION_POINTER_UP && i == e.actionIndex) continue; mx += e.getX(i); my += e.getY(i) }
+        val live = if (e.actionMasked == MotionEvent.ACTION_POINTER_UP) n - 1 else n
+        mx /= max(1, live); my /= max(1, live)
+
+        when (e.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                stopFling()
+                tpDownTime = e.eventTime
+                tpMoved = false
+                tpFingers = 1
+                downX = e.x; downY = e.y; lastX = mx; lastY = my
+                scrollAccX = 0f; scrollAccY = 0f
+                if (e.eventTime - lastTapTime < DOUBLE_TAP_MS) {
+                    mode = Mode.DRAG
+                    c.pointer(cursorX.toInt(), cursorY.toInt(), LEFT)
+                } else {
+                    mode = Mode.PENDING
+                }
+            }
+            MotionEvent.ACTION_POINTER_DOWN -> {
+                tpFingers = max(tpFingers, n)
+                if (mode == Mode.DRAG) c.pointer(cursorX.toInt(), cursorY.toInt(), 0)
+                mode = Mode.SCROLL
+                lastX = mx; lastY = my
+            }
+            MotionEvent.ACTION_POINTER_UP -> {
+                lastX = mx; lastY = my
+            }
+            MotionEvent.ACTION_MOVE -> {
+                val dx = mx - lastX; val dy = my - lastY
+                lastX = mx; lastY = my
+                if (!tpMoved && hypot(e.x - downX, e.y - downY) > slop) tpMoved = true
+                when (mode) {
+                    Mode.PENDING, Mode.DRAG -> if (tpMoved || mode == Mode.DRAG) {
+                        // Faster finger = pointer goes further (like a laptop).
+                        velocity?.computeCurrentVelocity(1000)
+                        val speed = hypot(velocity?.xVelocity ?: 0f, velocity?.yVelocity ?: 0f)
+                        val gain = (0.9f + speed / 2500f).coerceAtMost(2.6f)
+                        cursorX = (cursorX + dx * gain / fbSx).coerceIn(0f, (c.width - 1).toFloat())
+                        cursorY = (cursorY + dy * gain / fbSy).coerceIn(0f, (c.height - 1).toFloat())
+                        c.pointer(cursorX.toInt(), cursorY.toInt(), if (mode == Mode.DRAG) LEFT else 0)
+                    }
+                    Mode.SCROLL -> {
+                        if (hypot(dx, dy) > 0) tpMoved = true
+                        val fx = cursorX.toInt(); val fy = cursorY.toInt()
+                        scrollAccX -= dx; scrollAccY -= dy
+                        while (scrollAccY >= wheelStep) { wheel(c, fx, fy, WHEEL_DOWN); scrollAccY -= wheelStep }
+                        while (scrollAccY <= -wheelStep) { wheel(c, fx, fy, WHEEL_UP); scrollAccY += wheelStep }
+                        while (scrollAccX >= wheelStep) { wheel(c, fx, fy, WHEEL_RIGHT); scrollAccX -= wheelStep }
+                        while (scrollAccX <= -wheelStep) { wheel(c, fx, fy, WHEEL_LEFT); scrollAccX += wheelStep }
+                    }
+                    else -> Unit
+                }
+            }
+            MotionEvent.ACTION_UP -> {
+                val quick = e.eventTime - tpDownTime < 250
+                when {
+                    mode == Mode.DRAG -> { c.pointer(cursorX.toInt(), cursorY.toInt(), 0); lastTapTime = 0 }
+                    tpFingers >= 2 && !tpMoved && e.eventTime - tpDownTime < 400 -> {
+                        performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK)
+                        clickAtCursor(c, RIGHT)
+                    }
+                    mode == Mode.PENDING && !tpMoved && quick -> {
+                        clickAtCursor(c, LEFT)
+                        lastTapTime = e.eventTime
+                    }
+                    mode == Mode.SCROLL && tpMoved -> {
+                        velocity?.computeCurrentVelocity(1000)
+                        // Fling scrolls where the pointer is.
+                        downX = cursorX * fbSx; downY = cursorY * fbSy - panY
+                        startFling(velocity?.xVelocity ?: 0f, velocity?.yVelocity ?: 0f)
+                    }
+                }
+                mode = Mode.NONE
+                velocity?.recycle(); velocity = null
+            }
+            MotionEvent.ACTION_CANCEL -> {
+                if (mode == Mode.DRAG) c.pointer(cursorX.toInt(), cursorY.toInt(), 0)
+                mode = Mode.NONE
+                velocity?.recycle(); velocity = null
+            }
+        }
+        return true
+    }
+
+    private fun clickAtCursor(c: RfbClient, button: Int) {
+        val x = cursorX.toInt(); val y = cursorY.toInt()
+        focusY = cursorY * fbSy - panY
+        c.pointer(x, y, button)
+        c.pointer(x, y, 0)
+    }
+
     // ------------------------------------------------------------ real mouse
 
     private fun mouseEvent(e: MotionEvent): Boolean {
@@ -405,7 +527,14 @@ class DesktopView(context: Context) : View(context) {
     }
 
     private fun sendText(text: CharSequence) {
-        text.codePoints().forEach { send(Keysyms.forChar(it)) }
+        // Latin letters go as keys (so Ctrl/Alt from the key bar apply); other scripts
+        // (Hindi, emoji, …) are typed by the client through the clipboard.
+        val run = StringBuilder()
+        fun flush() { if (run.isNotEmpty()) { client?.type(run.toString()); run.setLength(0) } }
+        text.codePoints().forEach { cp ->
+            if (cp < 0x100) { flush(); send(Keysyms.forChar(cp)) } else run.appendCodePoint(cp)
+        }
+        flush()
     }
 
     /** Turns what the on-screen keyboard does into key presses. */

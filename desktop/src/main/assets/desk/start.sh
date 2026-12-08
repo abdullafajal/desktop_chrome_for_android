@@ -16,7 +16,7 @@ rm -f /tmp/.X1-lock /tmp/.X11-unix/X1 /tmp/.desk/vnc.sock
 Xvnc :1 -geometry "${W}x${H}" -depth 24 -SecurityTypes None \
   -rfbport -1 -rfbunixpath /tmp/.desk/vnc.sock -rfbunixmode 0600 \
   -nolisten tcp -nolisten local -extension MIT-SHM \
-  -AlwaysShared -AcceptSetDesktopSize -dpi 96 &
+  -AlwaysShared -AcceptSetDesktopSize -dpi 96 -CompareFB 0 -FrameRate 60 &
 
 i=0
 while [ ! -e /tmp/.X11-unix/X1 ] && [ $i -lt 100 ]; do sleep 0.1; i=$((i+1)); done
@@ -39,7 +39,7 @@ while true; do
     --disable-gpu --disable-dev-shm-usage --disable-features=Vulkan \
     --renderer-process-limit=4 --no-zygote \
     --force-device-scale-factor="$DSF" \
-    --start-maximized --restore-last-session \
+    --start-maximized --restore-last-session --enable-smooth-scrolling \
     --hide-crash-restore-bubble \
     $(cat /tmp/.desk/open-url 2>/dev/null)
   rm -f /tmp/.desk/open-url

@@ -17,7 +17,8 @@ import java.util.concurrent.TimeUnit
 /**
  * A small VNC (RFB 3.8) client for a local display server. Plain Kotlin/JVM, no Android.
  *
- * The framebuffer is kept as ARGB ints in [pixels]; read it while holding [lock].
+ * The framebuffer is kept in [pixels] as RGBA bytes (Android's ARGB_8888 memory layout,
+ * alpha always 0xFF), so it can be copied straight into a Bitmap. Read it holding [lock].
  * Supported: Raw and CopyRect updates, server-side resize (DesktopSize and
  * ExtendedDesktopSize, so the client can ask for a new size), pointer, keys, clipboard.
  */
@@ -42,8 +43,8 @@ class RfbClient(private val listener: Listener) {
     @Volatile var height = 0
         private set
 
-    /** ARGB_8888, row-major, [width] * [height]. Guarded by [lock]. */
-    var pixels = IntArray(0)
+    /** R,G,B,A bytes per pixel, row-major, [width] * [height] * 4. Guarded by [lock]. */
+    var pixels = ByteArray(0)
         private set
 
     private var connection: Closeable? = null
@@ -103,12 +104,12 @@ class RfbClient(private val listener: Listener) {
         readString() // desktop name
         resize(w, h)
 
-        // 32 bpp, depth 24, little endian, true colour, R<<16 G<<8 B → reads as 0x00RRGGBB.
+        // 32 bpp, depth 24, little endian, true colour, R<<0 G<<8 B<<16 → bytes R,G,B,pad.
         output.writeByte(0)
         output.write(ByteArray(3))
         output.writeByte(32); output.writeByte(24); output.writeByte(0); output.writeByte(1)
         output.writeShort(255); output.writeShort(255); output.writeShort(255)
-        output.writeByte(16); output.writeByte(8); output.writeByte(0)
+        output.writeByte(0); output.writeByte(8); output.writeByte(16)
         output.write(ByteArray(3))
 
         val encodings = intArrayOf(
@@ -135,7 +136,7 @@ class RfbClient(private val listener: Listener) {
         synchronized(lock) {
             width = w
             height = h
-            pixels = IntArray(w * h)
+            pixels = ByteArray(w * h * 4)
         }
         listener.onResize(w, h)
     }
@@ -237,21 +238,14 @@ class RfbClient(private val listener: Listener) {
         val buf = rowBuf
         for (row in 0 until h) {
             input.readFully(buf, 0, rowBytes)
+            var i = 3
+            while (i < rowBytes) { buf[i] = -1; i += 4 } // opaque
             synchronized(lock) {
                 val fbW = width
                 val py = y + row
-                if (py >= height) return@synchronized
-                var o = py * fbW + x
+                if (py >= height || x >= fbW) return@synchronized
                 val cols = minOf(w, fbW - x)
-                var b = 0
-                val px = pixels
-                for (c in 0 until cols) {
-                    px[o++] = (0xFF shl 24) or
-                        ((buf[b + 2].toInt() and 0xFF) shl 16) or
-                        ((buf[b + 1].toInt() and 0xFF) shl 8) or
-                        (buf[b].toInt() and 0xFF)
-                    b += 4
-                }
+                System.arraycopy(buf, 0, pixels, (py * fbW + x) * 4, cols * 4)
             }
         }
     }
@@ -260,10 +254,11 @@ class RfbClient(private val listener: Listener) {
         val fbW = width
         if (sx + w > fbW || dx + w > fbW || sy + h > height || dy + h > height) return@synchronized
         val px = pixels
+        val n = w * 4
         if (dy > sy) {
-            for (row in h - 1 downTo 0) System.arraycopy(px, (sy + row) * fbW + sx, px, (dy + row) * fbW + dx, w)
+            for (row in h - 1 downTo 0) System.arraycopy(px, ((sy + row) * fbW + sx) * 4, px, ((dy + row) * fbW + dx) * 4, n)
         } else {
-            for (row in 0 until h) System.arraycopy(px, (sy + row) * fbW + sx, px, (dy + row) * fbW + dx, w)
+            for (row in 0 until h) System.arraycopy(px, ((sy + row) * fbW + sx) * 4, px, ((dy + row) * fbW + dx) * 4, n)
         }
     }
 
@@ -277,11 +272,13 @@ class RfbClient(private val listener: Listener) {
         output.flush()
     }
 
+    private val outLock = Any()
+
     private fun sendAsync(block: () -> Unit) {
         if (closed) return
         try {
             writer.execute {
-                try { if (!closed) block() } catch (e: IOException) { close() }
+                try { if (!closed) synchronized(outLock) { block() } } catch (e: IOException) { close() }
             }
         } catch (_: Exception) {
             // executor shut down
@@ -298,6 +295,64 @@ class RfbClient(private val listener: Listener) {
     }
 
     fun key(keysym: Int, down: Boolean) = sendAsync {
+        output.writeByte(4)
+        output.writeByte(if (down) 1 else 0)
+        output.writeShort(0)
+        output.writeInt(keysym)
+        output.flush()
+    }
+
+    @Volatile private var provided: java.util.concurrent.CountDownLatch? = null
+
+    /**
+     * Types [text]. Latin-1 goes as key presses. Other scripts (Hindi, emoji, …) are
+     * pasted through the clipboard, one piece at a time: typing them as keys makes the
+     * server invent keys on the fly, which apps sometimes misread.
+     */
+    fun type(text: String) {
+        val run = StringBuilder()
+        fun flushRun() {
+            if (run.isEmpty()) return
+            val piece = run.toString()
+            run.setLength(0)
+            if (!extendedClipboard) {
+                piece.codePoints().forEach { keyPress(0x01000000 or it) }
+                return
+            }
+            sendAsync {
+                val latch = java.util.concurrent.CountDownLatch(1)
+                provided = latch
+                outgoingClip = piece
+                writeClipFlags(CLIP_NOTIFY or CLIP_TEXT)
+                writeKey(0xffe3, true); writeKey('v'.code, true); writeKey('v'.code, false); writeKey(0xffe3, false)
+            }
+            // Wait (on the writer, so later keys stay in order) until the app has taken it.
+            sendAsync0 {
+                provided?.await(1500, TimeUnit.MILLISECONDS)
+                Thread.sleep(15)
+            }
+        }
+        var i = 0
+        while (i < text.length) {
+            val cp = text.codePointAt(i)
+            i += Character.charCount(cp)
+            when {
+                cp == '\n'.code -> { flushRun(); keyPress(0xff0d) }
+                cp == '\t'.code -> { flushRun(); keyPress(0xff09) }
+                cp < 0x100 -> { flushRun(); keyPress(cp) }
+                else -> run.appendCodePoint(cp)
+            }
+        }
+        flushRun()
+    }
+
+    /** Runs on the writer thread without holding the output lock (for waiting). */
+    private fun sendAsync0(block: () -> Unit) {
+        if (closed) return
+        try { writer.execute { try { if (!closed) block() } catch (_: Exception) {} } } catch (_: Exception) {}
+    }
+
+    private fun writeKey(keysym: Int, down: Boolean) {
         output.writeByte(4)
         output.writeByte(if (down) 1 else 0)
         output.writeShort(0)
@@ -351,23 +406,28 @@ class RfbClient(private val listener: Listener) {
                 }
             }
             flags and CLIP_NOTIFY != 0 -> if (flags and CLIP_TEXT != 0) sendAsync { writeClipFlags(CLIP_REQUEST or CLIP_TEXT) }
-            flags and CLIP_REQUEST != 0 -> sendAsync {
-                val text = outgoingClip ?: return@sendAsync
-                if (flags and CLIP_TEXT == 0) return@sendAsync
-                val data = (text.replace("\r\n", "\n").replace("\n", "\r\n")).toByteArray(Charsets.UTF_8) + 0.toByte()
-                val raw = java.io.ByteArrayOutputStream()
-                java.io.DataOutputStream(raw).apply { writeInt(data.size); write(data) }
-                val deflater = java.util.zip.Deflater()
-                val zipped = java.io.ByteArrayOutputStream()
-                java.util.zip.DeflaterOutputStream(zipped, deflater).use { it.write(raw.toByteArray()) }
-                deflater.end()
-                val z = zipped.toByteArray()
-                output.writeByte(6)
-                output.write(ByteArray(3))
-                output.writeInt(-(4 + z.size))
-                output.writeInt(CLIP_PROVIDE or CLIP_TEXT)
-                output.write(z)
-                output.flush()
+            flags and CLIP_REQUEST != 0 -> {
+                // Answered right here (not queued): a paste may be waiting for it.
+                val text = outgoingClip
+                if (text != null && flags and CLIP_TEXT != 0) {
+                    val data = text.replace("\r\n", "\n").replace("\n", "\r\n").toByteArray(Charsets.UTF_8) + 0.toByte()
+                    val raw = java.io.ByteArrayOutputStream()
+                    java.io.DataOutputStream(raw).apply { writeInt(data.size); write(data) }
+                    val deflater = java.util.zip.Deflater()
+                    val zipped = java.io.ByteArrayOutputStream()
+                    java.util.zip.DeflaterOutputStream(zipped, deflater).use { it.write(raw.toByteArray()) }
+                    deflater.end()
+                    val z = zipped.toByteArray()
+                    synchronized(outLock) {
+                        output.writeByte(6)
+                        output.write(ByteArray(3))
+                        output.writeInt(-(4 + z.size))
+                        output.writeInt(CLIP_PROVIDE or CLIP_TEXT)
+                        output.write(z)
+                        output.flush()
+                    }
+                }
+                provided?.countDown()
             }
             flags and CLIP_PEEK != 0 -> sendAsync {
                 writeClipFlags(CLIP_NOTIFY or (if (outgoingClip != null) CLIP_TEXT else 0))
