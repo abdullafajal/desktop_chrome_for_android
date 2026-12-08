@@ -18,3 +18,4 @@ dependencyResolutionManagement {
 
 rootProject.name = "DesktopBrowser"
 include(":app")
+include(":desktop")

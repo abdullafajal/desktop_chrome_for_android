@@ -1,0 +1,30 @@
+name: Build Linux system (rootfs)
+
+# The Desktop Chrome app downloads this on first launch.
+on:
+  push:
+    branches: [main]
+    paths: [rootfs/**, .github/workflows/rootfs.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  rootfs:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build
+        run: ./rootfs/build.sh rootfs-arm64.tar.gz
+
+      - name: Publish
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: rootfs-v1
+          name: Linux system for Desktop Chrome (v1)
+          make_latest: false
+          body: Downloaded by the Desktop Chrome app on first launch. You don't need to download this yourself.
+          files: rootfs-arm64.tar.gz
