@@ -86,9 +86,18 @@ class ExtensionManager(private val context: Context, private val browser: Browse
             }
         })
         controller.list().accept({ list -> list?.forEach { register(it) } }, { })
+        startBridge()
     }
 
     fun find(id: String) = installed.firstOrNull { it.id == id }
+
+    /** Built-in helper that carries chrome.debugger work from extensions to [DebuggerBridge]. */
+    private fun startBridge() {
+        val bridge = DebuggerBridge(browser) { id -> pinPrefs.getBoolean("debugger:$id", false) }
+        controller.ensureBuiltIn("resource://android/assets/bridge/", BRIDGE_ID).accept({ ext ->
+            ext?.setMessageDelegate(bridge, "deskbrowser")
+        }, { e -> android.util.Log.w("DesktopBrowser", "Bridge extension failed to load", e) })
+    }
 
     private fun register(extension: WebExtension) {
         if (extension.isBuiltIn) return
@@ -295,7 +304,10 @@ class ExtensionManager(private val context: Context, private val browser: Browse
     }
 
     private fun rememberConversion(result: CrxConverter.Result) {
-        pinPrefs.edit().putBoolean("sidepanel:" + result.geckoId, result.sidePanel).apply()
+        pinPrefs.edit()
+            .putBoolean("sidepanel:" + result.geckoId, result.sidePanel)
+            .putBoolean("debugger:" + result.geckoId, result.debugger)
+            .apply()
         scope.launch { find(result.geckoId)?.sidePanel = result.sidePanel }
     }
 
@@ -445,6 +457,8 @@ class ExtensionManager(private val context: Context, private val browser: Browse
     }
 
     companion object {
+        const val BRIDGE_ID = "bridge@deskbrowser.app"
+
         const val NIGHTLY_APK =
             "https://github.com/abdullafajal/desktop_chrome_for_android/releases/latest/download/desktop-browser-nightly-arm64-v8a.apk"
     }

@@ -39,7 +39,7 @@ object CrxConverter {
     }
 
     /** What the conversion did, for the UI. */
-    data class Result(val geckoId: String, val sidePanel: Boolean)
+    data class Result(val geckoId: String, val sidePanel: Boolean, val debugger: Boolean = false)
 
     /**
      * Rewrites the manifest for Gecko, adds the Chrome compatibility script and
@@ -163,8 +163,11 @@ object CrxConverter {
             manifest.remove(key)
         }
         val permissions = manifest.optJSONArray("permissions")
+        var debugger = false
         if (permissions != null) {
-            val unsupported = setOf("sidePanel", "offscreen", "readingList", "tabGroups", "enterprise.platformKeys")
+            // "debugger" is provided by our compat layer (see DebuggerBridge), not by Gecko.
+            debugger = (0 until permissions.length()).any { permissions.optString(it) == "debugger" }
+            val unsupported = setOf("sidePanel", "offscreen", "readingList", "tabGroups", "enterprise.platformKeys", "debugger")
             val kept = JSONArray()
             for (i in 0 until permissions.length()) {
                 val p = permissions.optString(i)
@@ -172,7 +175,7 @@ object CrxConverter {
             }
             manifest.put("permissions", kept)
         }
-        return Result(gecko.getString("id"), sidePanel)
+        return Result(gecko.getString("id"), sidePanel, debugger)
     }
 
     private fun stripBom(s: String) = if (s.startsWith("﻿")) s.substring(1) else s
