@@ -7,7 +7,9 @@ export HOME=/root DISPLAY=:1 XDG_RUNTIME_DIR=/tmp/runtime
 export GOOGLE_API_KEY=no GOOGLE_DEFAULT_CLIENT_ID=no GOOGLE_DEFAULT_CLIENT_SECRET=no
 export NO_AT_BRIDGE=1
 
-mkdir -p /tmp/.X11-unix /tmp/runtime /tmp/.desk /root/Downloads
+mkdir -p /tmp/.X11-unix /tmp/runtime /tmp/.desk /root/Downloads /root/.config/gtk-3.0
+# Shortcuts in the open/save file window.
+printf 'file:///root/Phone Phone\nfile:///root/Downloads Downloads\n' > /root/.config/gtk-3.0/bookmarks
 chmod 1777 /tmp /tmp/.X11-unix 2>/dev/null
 chmod 700 /tmp/runtime
 rm -f /tmp/.X1-lock /tmp/.X11-unix/X1 /tmp/.desk/vnc.sock

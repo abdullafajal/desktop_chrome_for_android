@@ -213,7 +213,29 @@ class DesktopActivity : Activity() {
             if (r - l != orr - ol || b - t != ob - ot) onDesktopResized()
         }
         view.post { launch() }
+        if (!hasStorage()) {
+            // For downloads to the phone and uploads from it.
+            requestPermissions(arrayOf(Manifest.permission.WRITE_EXTERNAL_STORAGE), 2)
+        }
         view.requestFocus()
+    }
+
+    private fun hasStorage() =
+        checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, results: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, results)
+        // Granted while the browser runs: restart it so it can see the phone's files.
+        if (requestCode == 2 && results.firstOrNull() == PackageManager.PERMISSION_GRANTED && started) restartBrowser()
+    }
+
+    private fun restartBrowser() {
+        client?.let { desktop?.client = null; client = null; it.close() }
+        Engine.stop()
+        desktop?.resetPicture()
+        showOverlay("Starting Chrome…", busy = true)
+        started = false
+        launch()
     }
 
     private fun desktopSize(): Pair<Int, Int> {
@@ -370,11 +392,7 @@ class DesktopActivity : Activity() {
             "Chrome couldn't start." + if (details.isNotBlank()) "\n\n$details" else "",
             busy = false,
             action = "Try again" to {
-                Engine.stop()
-                desktop?.resetPicture()
-                showOverlay("Starting Chrome…", busy = true)
-                started = false
-                launch()
+                restartBrowser()
             },
         )
     }

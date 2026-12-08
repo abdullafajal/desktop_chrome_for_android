@@ -101,6 +101,9 @@ object Engine {
     // ------------------------------------------------------------------ setup
 
     private fun prepare(ctx: Context, root: File) {
+        File(root, "root/Downloads").mkdirs()
+        File(root, "root/Phone").mkdirs()
+
         // Start script (from the APK, so app updates can change it).
         val script = File(root, "opt/desk/start.sh")
         script.parentFile?.mkdirs()
@@ -149,9 +152,12 @@ object Engine {
         for ((name, _) in FAKE_PROC) {
             if (!File("/proc/$name").canRead()) args += listOf("-b", "${File(fake, name).path}:/proc/$name")
         }
-        // Downloads go to the phone's Download folder when the app may write there.
+        // Downloads go to the phone's Download folder, and uploads can pick any file on the
+        // phone (shown as "Phone"), when the app has storage permission.
         val downloads = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
         if (downloads.canWrite()) args += listOf("-b", "${downloads.path}:/root/Downloads")
+        val phone = Environment.getExternalStorageDirectory()
+        if (phone.canRead()) args += listOf("-b", "${phone.path}:/root/Phone")
         return args
     }
 
