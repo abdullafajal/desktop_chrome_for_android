@@ -1,0 +1,32 @@
+name: Build APK
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Unit tests
+        run: ./gradlew --no-daemon testStableDebugUnitTest
+
+      - name: Build APKs (stable + nightly engine)
+        run: ./gradlew --no-daemon assembleStableRelease assembleNightlyRelease
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-browser-apks
+          path: app/build/outputs/apk/**/*.apk
+          if-no-files-found: error
