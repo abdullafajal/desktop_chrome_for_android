@@ -71,7 +71,9 @@ class CrxConverterTest {
                 m.getJSONObject("browser_specific_settings").getJSONObject("gecko").getString("id"),
             )
             val bg = m.getJSONObject("background")
-            assertEquals("bg.js", bg.getJSONArray("scripts").getString(0))
+            assertEquals(ChromeCompat.FILE, bg.getJSONArray("scripts").getString(0))
+            assertEquals("bg.js", bg.getJSONArray("scripts").getString(1))
+            assertTrue(z.getEntry(ChromeCompat.FILE) != null)
             assertFalse(bg.has("service_worker"))
             assertEquals("module", bg.getString("type"))
             assertFalse(m.has("update_url"))
@@ -88,6 +90,48 @@ class CrxConverterTest {
         val m = JSONObject("""{"browser_specific_settings":{"gecko":{"id":"me@example.org"}}}""")
         CrxConverter.patchManifest(m, "x")
         assertEquals("me@example.org", m.getJSONObject("browser_specific_settings").getJSONObject("gecko").getString("id"))
+    }
+
+    @Test
+    fun sidePanelBecomesActionPopupAndPagesGetCompatScript() {
+        val manifest = """
+            {
+              "manifest_version": 3, "name": "Panel", "version": "1",
+              "side_panel": { "default_path": "sidepanel.html" },
+              "action": { "default_title": "Open" },
+              "background": { "service_worker": "sw/main.js" }
+            }
+        """.trimIndent()
+        val sw = "importScripts('lib.js', \"/shared/util.js\");\nchrome.sidePanel.setPanelBehavior({});"
+        val html = "<!doctype html><html><HEAD lang=en><title>x</title></HEAD><body><header>h</header></body></html>"
+        val crx = crx3(zip(mapOf("manifest.json" to manifest, "sw/main.js" to sw, "sidepanel.html" to html)))
+        val out = File.createTempFile("ext", ".xpi")
+        val result = CrxConverter.convert(crx, "pppppppppppppppppppppppppppppppp", out)
+        assertTrue(result.sidePanel)
+        assertEquals("pppppppppppppppppppppppppppppppp@chrome-store", result.geckoId)
+
+        ZipFile(out).use { z ->
+            val m = JSONObject(z.getInputStream(z.getEntry("manifest.json")).bufferedReader().readText())
+            assertEquals("sidepanel.html", m.getJSONObject("action").getString("default_popup"))
+            assertFalse(m.has("side_panel"))
+            val scripts = m.getJSONObject("background").getJSONArray("scripts")
+            assertEquals(
+                listOf(ChromeCompat.FILE, "sw/lib.js", "shared/util.js", "sw/main.js"),
+                (0 until scripts.length()).map { scripts.getString(it) },
+            )
+            val page = z.getInputStream(z.getEntry("sidepanel.html")).bufferedReader().readText()
+            assertTrue(page.contains("<HEAD lang=en><script src=\"/${ChromeCompat.FILE}\"></script><title>"))
+            assertEquals(1, Regex(ChromeCompat.FILE).findAll(page).count())
+        }
+        out.delete()
+    }
+
+    @Test
+    fun existingPopupIsKept() {
+        val m = JSONObject("""{"manifest_version":3,"side_panel":{"default_path":"p.html"},"action":{"default_popup":"pop.html"}}""")
+        val r = CrxConverter.patchManifest(m, "x")
+        assertFalse(r.sidePanel)
+        assertEquals("pop.html", m.getJSONObject("action").getString("default_popup"))
     }
 
     @Test(expected = java.io.IOException::class)

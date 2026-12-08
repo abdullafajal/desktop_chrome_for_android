@@ -121,7 +121,8 @@ class BrowserState(
             tab.session.loadUri(pending)
         }
         showTabSwitcher = false
-        extensions.closePopup()
+        // A docked side panel stays open across tabs, like Chrome's; popups close.
+        if (!(desktopLayout && extensions.popup?.ui?.sidePanel == true)) extensions.closePopup()
     }
 
     fun closeTab(tab: Tab) {

@@ -64,6 +64,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -252,6 +253,34 @@ fun DesktopPopup(browser: BrowserState, popup: ExtensionPopup, anchors: PopupAnc
                 color = Color.White,
             ) {
                 SessionView(popup.session, Modifier.fillMaxSize())
+            }
+        }
+    }
+}
+
+/** Landscape, side-panel extensions: docked on the right, full height, like Chrome's side panel. */
+@Composable
+fun SidePanel(browser: BrowserState, popup: ExtensionPopup) {
+    Box(Modifier.fillMaxHeight()) {
+        val screenWidth = LocalConfiguration.current.screenWidthDp.dp
+        val width = min(400.dp, screenWidth * 0.42f)
+        Row(Modifier.fillMaxHeight().width(width)) {
+            Box(Modifier.fillMaxHeight().width(1.dp).background(Palette.divider))
+            Column(Modifier.fillMaxHeight().weight(1f).background(Color.White)) {
+                Row(
+                    Modifier.fillMaxWidth().height(44.dp).padding(start = 12.dp, end = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    ExtensionIcon(popup.ui, popup.ui.actionFor(browser.selected?.session), 18.dp)
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        popup.ui.name, fontSize = 14.sp, fontWeight = FontWeight.Medium,
+                        modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    )
+                    ToolIcon(Icons.Rounded.Close, "Close side panel", size = 32.dp) { browser.extensions.closePopup() }
+                }
+                HorizontalDivider(color = Palette.divider)
+                SessionView(popup.session, Modifier.fillMaxWidth().weight(1f))
             }
         }
     }

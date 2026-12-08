@@ -36,6 +36,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -256,7 +257,10 @@ private fun ChromeStoreBanner(browser: BrowserState, id: String) {
             if (installed) "This Chrome extension is installed." else "Add this Chrome extension to this browser.",
             color = Palette.text, fontSize = 14.sp, modifier = Modifier.weight(1f),
         )
-        if (!installed) {
+        if (installed) {
+            // Re-converting picks up compatibility fixes made since it was added.
+            TextButton(onClick = { browser.extensions.installFromChromeStore(id) }) { Text("Reinstall") }
+        } else {
             Button(onClick = { browser.extensions.installFromChromeStore(id) }) { Text("Add extension") }
         }
     }

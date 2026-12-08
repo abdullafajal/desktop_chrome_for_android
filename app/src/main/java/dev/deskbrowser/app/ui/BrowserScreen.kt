@@ -5,6 +5,8 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -72,7 +74,16 @@ fun BrowserScreen(browser: BrowserState, bridge: ActivityBridge) {
             if (!browser.fullscreen) {
                 if (desktop) DesktopChrome(browser, anchors) else MobileTopBar(browser, anchors)
             }
-            PageArea(browser, Modifier.fillMaxWidth().weight(1f))
+            val panel = extensions.popup?.takeIf { desktop && it.ui.sidePanel && !browser.fullscreen }
+            if (panel != null) {
+                // Chrome-style side panel: the page shrinks, the panel docks on the right.
+                Row(Modifier.fillMaxWidth().weight(1f)) {
+                    PageArea(browser, Modifier.fillMaxHeight().weight(1f))
+                    SidePanel(browser, panel)
+                }
+            } else {
+                PageArea(browser, Modifier.fillMaxWidth().weight(1f))
+            }
             if (!desktop && !browser.fullscreen) MobileBottomBar(browser, bridge)
         }
 
@@ -83,7 +94,11 @@ fun BrowserScreen(browser: BrowserState, bridge: ActivityBridge) {
             ExtensionsScreen(browser, bridge, Modifier.fillMaxSize().background(Color.White).then(padding))
         }
         extensions.popup?.let { popup ->
-            if (desktop) DesktopPopup(browser, popup, anchors) else MobilePopupSheet(browser, popup)
+            when {
+                desktop && popup.ui.sidePanel -> Unit // docked in the layout above
+                desktop -> DesktopPopup(browser, popup, anchors)
+                else -> MobilePopupSheet(browser, popup)
+            }
         }
         BusyNote(browser, Modifier.then(padding))
     }

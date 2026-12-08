@@ -38,11 +38,15 @@ object CrxConverter {
         return bytes.copyOfRange(zipStart, bytes.size)
     }
 
+    /** What the conversion did, for the UI. */
+    data class Result(val geckoId: String, val sidePanel: Boolean)
+
     /**
-     * Rewrites the manifest for Gecko and writes an installable .xpi.
+     * Rewrites the manifest for Gecko, adds the Chrome compatibility script and
+     * writes an installable .xpi.
      * @param id the Chrome Web Store id, used to give the add-on a stable Gecko id.
      */
-    fun convert(crx: ByteArray, id: String?, out: File) {
+    fun convert(crx: ByteArray, id: String?, out: File): Result {
         val zip = crxToZip(crx)
         val entries = LinkedHashMap<String, ByteArray>()
         ZipInputStream(ByteArrayInputStream(zip)).use { zin ->
@@ -57,8 +61,17 @@ object CrxConverter {
         }
         val manifestBytes = entries["manifest.json"] ?: throw IOException("manifest.json is missing")
         val manifest = JSONObject(stripBom(String(manifestBytes, Charsets.UTF_8)))
-        patchManifest(manifest, id)
+        val result = patchManifest(manifest, id) { path -> entries[path.trimStart('/')] }
         entries["manifest.json"] = manifest.toString(2).toByteArray(Charsets.UTF_8)
+
+        // The compat script goes into every extension page, first thing in <head>.
+        entries[ChromeCompat.FILE] = ChromeCompat.SCRIPT.toByteArray(Charsets.UTF_8)
+        for (name in entries.keys.toList()) {
+            val lower = name.lowercase()
+            if (lower.endsWith(".html") || lower.endsWith(".htm")) {
+                entries[name] = injectScript(String(entries.getValue(name), Charsets.UTF_8)).toByteArray(Charsets.UTF_8)
+            }
+        }
 
         out.parentFile?.mkdirs()
         ZipOutputStream(out.outputStream().buffered()).use { zout ->
@@ -69,9 +82,31 @@ object CrxConverter {
                 zout.closeEntry()
             }
         }
+        return result
     }
 
-    internal fun patchManifest(manifest: JSONObject, id: String?) {
+    private val headTag = Regex("<head(\\s[^>]*)?>", RegexOption.IGNORE_CASE)
+
+    internal fun injectScript(html: String): String {
+        val tag = "<script src=\"/${ChromeCompat.FILE}\"></script>"
+        if (html.contains(ChromeCompat.FILE)) return html
+        val head = headTag.find(html)
+        return if (head != null) html.substring(0, head.range.last + 1) + tag + html.substring(head.range.last + 1)
+        else tag + html
+    }
+
+    private val importScriptsCall = Regex("importScripts\\s*\\(([^)]*)\\)")
+    private val quoted = Regex("[\"']([^\"']+)[\"']")
+
+    /**
+     * @param readFile reads a file of the package (used to find importScripts() in the
+     *   service worker, so those scripts load before it as background scripts).
+     */
+    internal fun patchManifest(
+        manifest: JSONObject,
+        id: String?,
+        readFile: (String) -> ByteArray? = { null },
+    ): Result {
         // Gecko needs an explicit id for unsigned (and all MV3) extensions.
         val bss = manifest.optJSONObject("browser_specific_settings") ?: JSONObject()
         val gecko = bss.optJSONObject("gecko") ?: JSONObject()
@@ -81,11 +116,46 @@ object CrxConverter {
         manifest.remove("update_url")
         manifest.remove("key")
 
-        // MV3 service worker → Gecko event page (same script; Gecko gives it the same APIs).
+        // MV3 service worker -> Gecko background script (same file, same APIs),
+        // with the compat script and any importScripts() files loaded first.
         val background = manifest.optJSONObject("background")
         if (background != null && background.has("service_worker") && !background.has("scripts")) {
-            background.put("scripts", JSONArray().put(background.getString("service_worker")))
+            val worker = background.getString("service_worker").trimStart('/')
+            val scripts = JSONArray().put(ChromeCompat.FILE)
+            val isModule = background.optString("type") == "module"
+            if (!isModule) {
+                readFile(worker)?.let { String(it, Charsets.UTF_8) }?.let { source ->
+                    val base = worker.substringBeforeLast('/', "")
+                    for (call in importScriptsCall.findAll(source)) {
+                        for (q in quoted.findAll(call.groupValues[1])) {
+                            val path = q.groupValues[1]
+                            if (path.contains("://")) continue
+                            val resolved = if (path.startsWith("/") || base.isEmpty()) path.trimStart('/') else "$base/$path"
+                            scripts.put(resolved)
+                        }
+                    }
+                }
+            }
+            scripts.put(worker)
+            background.put("scripts", scripts)
             background.remove("service_worker")
+        } else if (background != null && background.has("scripts")) {
+            val old = background.getJSONArray("scripts")
+            val scripts = JSONArray().put(ChromeCompat.FILE)
+            for (i in 0 until old.length()) scripts.put(old.get(i))
+            background.put("scripts", scripts)
+        }
+
+        // Chrome's side panel -> the toolbar button's page (docked on the right in landscape).
+        var sidePanel = false
+        val panelPath = manifest.optJSONObject("side_panel")?.optString("default_path")?.takeIf { it.isNotBlank() }
+        if (panelPath != null) {
+            val key = if (manifest.optInt("manifest_version", 2) >= 3) "action" else "browser_action"
+            val action = manifest.optJSONObject(key) ?: JSONObject().also { manifest.put(key, it) }
+            if (!action.has("default_popup")) {
+                action.put("default_popup", panelPath)
+                sidePanel = true
+            }
         }
 
         // Chrome-only keys Gecko rejects or ignores loudly.
@@ -102,6 +172,7 @@ object CrxConverter {
             }
             manifest.put("permissions", kept)
         }
+        return Result(gecko.getString("id"), sidePanel)
     }
 
     private fun stripBom(s: String) = if (s.startsWith("﻿")) s.substring(1) else s

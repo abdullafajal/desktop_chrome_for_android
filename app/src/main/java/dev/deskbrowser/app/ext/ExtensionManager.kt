@@ -39,6 +39,9 @@ class ExtensionUi(extension: WebExtension) {
     val tabActions = mutableStateMapOf<GeckoSession, WebExtension.Action>()
     var pinned by mutableStateOf(true)
 
+    /** A Chrome side-panel extension: its page docks on the right in landscape. */
+    var sidePanel by mutableStateOf(false)
+
     val name: String get() = extension.metaData.name ?: extension.id
     val enabled: Boolean get() = extension.metaData.enabled
 
@@ -92,6 +95,7 @@ class ExtensionManager(private val context: Context, private val browser: Browse
         val ui = find(extension.id)?.also { it.extension = extension }
             ?: ExtensionUi(extension).also {
                 it.pinned = pinPrefs.getBoolean(extension.id, true)
+                it.sidePanel = pinPrefs.getBoolean("sidepanel:" + extension.id, false)
                 installed.add(it)
             }
         val actionDelegate = actionDelegate(ui)
@@ -279,7 +283,7 @@ class ExtensionManager(private val context: Context, private val browser: Browse
                         ?: error("Can't read the file")
                     val out = File(context.filesDir, "extensions/local-${System.currentTimeMillis()}.xpi")
                     val isCrx = bytes.size > 4 && String(bytes, 0, 4, Charsets.US_ASCII) == "Cr24"
-                    if (isCrx) CrxConverter.convert(bytes, null, out) else {
+                    if (isCrx) rememberConversion(CrxConverter.convert(bytes, null, out)) else {
                         out.parentFile?.mkdirs(); out.writeBytes(bytes)
                     }
                     out
@@ -288,6 +292,11 @@ class ExtensionManager(private val context: Context, private val browser: Browse
             result.onSuccess { installFromUrl(Uri.fromFile(it).toString()) }
                 .onFailure { busy = null; browser.toast("Couldn't install: ${it.message}") }
         }
+    }
+
+    private fun rememberConversion(result: CrxConverter.Result) {
+        pinPrefs.edit().putBoolean("sidepanel:" + result.geckoId, result.sidePanel).apply()
+        scope.launch { find(result.geckoId)?.sidePanel = result.sidePanel }
     }
 
     /** Downloads a Chrome extension from the Chrome Web Store and installs it. */
@@ -301,12 +310,14 @@ class ExtensionManager(private val context: Context, private val browser: Browse
     fun installCrxFromUrl(url: String, id: String?) {
         if (!BuildConfig.UNSIGNED_EXTENSIONS) {
             browser.prompts.show(
-                DialogRequest.Alert(
-                    "Chrome extensions need the Nightly build",
-                    "This build only installs extensions signed by Mozilla (addons.mozilla.org), " +
-                        "which most popular Chrome extensions also publish. Install the Nightly build " +
-                        "to add extensions straight from the Chrome Web Store.",
-                ) {}
+                DialogRequest.Confirm(
+                    "Chrome extensions need the Nightly app",
+                    "This app only installs extensions signed by Mozilla (addons.mozilla.org). " +
+                        "The Nightly app installs extensions straight from the Chrome Web Store, " +
+                        "and installs next to this one.",
+                    positive = "Download Nightly",
+                    negative = "Not now",
+                ) { download -> if (download) browser.newTab(NIGHTLY_APK) }
             )
             return
         }
@@ -316,7 +327,7 @@ class ExtensionManager(private val context: Context, private val browser: Browse
                 withContext(Dispatchers.IO) {
                     val bytes = download(url)
                     val out = File(context.filesDir, "extensions/${id ?: "crx-" + System.currentTimeMillis()}.xpi")
-                    CrxConverter.convert(bytes, id, out)
+                    rememberConversion(CrxConverter.convert(bytes, id, out))
                     out
                 }
             }
@@ -431,5 +442,10 @@ class ExtensionManager(private val context: Context, private val browser: Browse
         p == "clipboardWrite" -> "Write to the clipboard"
         p == "geolocation" -> "Know your location"
         else -> p
+    }
+
+    companion object {
+        const val NIGHTLY_APK =
+            "https://github.com/abdullafajal/desktop_chrome_for_android/releases/latest/download/desktop-browser-nightly-arm64-v8a.apk"
     }
 }
