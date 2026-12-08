@@ -199,11 +199,37 @@ class DesktopView(context: Context) : View(context) {
     }
 
     private var pinchAcc = 1f
+    private var pinchZoomed = false
+
+    // Two-finger tap (right click): where the fingers started and how far they went.
+    private var twoStart = 0L
+    private var twoMoved = false
+    private val twoStartX = FloatArray(2)
+    private val twoStartY = FloatArray(2)
+
+    private fun startTwoFingers(e: MotionEvent) {
+        twoStart = e.eventTime
+        twoMoved = false
+        for (i in 0 until 2) {
+            twoStartX[i] = e.getX(min(i, e.pointerCount - 1))
+            twoStartY[i] = e.getY(min(i, e.pointerCount - 1))
+        }
+    }
+
+    private fun trackTwoFingers(e: MotionEvent) {
+        for (i in 0 until min(2, e.pointerCount)) {
+            if (hypot(e.getX(i) - twoStartX[i], e.getY(i) - twoStartY[i]) > slop) twoMoved = true
+        }
+    }
+
+    private fun isTwoFingerTap(e: MotionEvent) = !twoMoved && e.eventTime - twoStart < 400
+
     private val scaleDetector = ScaleGestureDetector(context, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
         override fun onScale(d: ScaleGestureDetector): Boolean {
             pinchAcc *= d.scaleFactor
             val c = client ?: return true
             while (pinchAcc > 1.2f || pinchAcc < 1 / 1.2f) {
+                pinchZoomed = true
                 val zoomIn = pinchAcc > 1
                 pinchAcc = if (zoomIn) pinchAcc / 1.2f else pinchAcc * 1.2f
                 c.pointer(fbX(d.focusX), fbY(d.focusY), 0)
@@ -242,6 +268,10 @@ class DesktopView(context: Context) : View(context) {
             MotionEvent.ACTION_POINTER_DOWN -> {
                 removeCallbacks(longPress)
                 if (mode == Mode.DRAG) c.pointer(fbX(lastX), fbY(lastY), 0)
+                if (mode != Mode.PINCH) {
+                    startTwoFingers(e)
+                    pinchZoomed = false
+                } else if (e.pointerCount > 2) twoMoved = true // three fingers: not a tap
                 mode = Mode.PINCH
                 pinchAcc = 1f
             }
@@ -254,6 +284,7 @@ class DesktopView(context: Context) : View(context) {
                     }
                     Mode.SCROLL -> scrollBy(c, lastX - x, lastY - y)
                     Mode.DRAG -> c.pointer(fbX(x), fbY(y), LEFT)
+                    Mode.PINCH -> trackTwoFingers(e)
                     else -> Unit
                 }
                 lastX = x; lastY = y
@@ -273,6 +304,11 @@ class DesktopView(context: Context) : View(context) {
                     Mode.SCROLL -> {
                         velocity?.computeCurrentVelocity(1000)
                         startFling(velocity?.xVelocity ?: 0f, velocity?.yVelocity ?: 0f)
+                    }
+                    Mode.PINCH -> if (!pinchZoomed && isTwoFingerTap(e)) {
+                        // Two-finger tap: right click between the fingers.
+                        performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK)
+                        click((twoStartX[0] + twoStartX[1]) / 2, (twoStartY[0] + twoStartY[1]) / 2, RIGHT)
                     }
                     else -> Unit
                 }
@@ -401,6 +437,7 @@ class DesktopView(context: Context) : View(context) {
                 }
             }
             MotionEvent.ACTION_POINTER_DOWN -> {
+                if (tpFingers < 2) startTwoFingers(e) else if (n > 2) twoMoved = true
                 tpFingers = max(tpFingers, n)
                 if (mode == Mode.DRAG) c.pointer(cursorX.toInt(), cursorY.toInt(), 0)
                 mode = Mode.SCROLL
@@ -424,7 +461,7 @@ class DesktopView(context: Context) : View(context) {
                         c.pointer(cursorX.toInt(), cursorY.toInt(), if (mode == Mode.DRAG) LEFT else 0)
                     }
                     Mode.SCROLL -> {
-                        if (hypot(dx, dy) > 0) tpMoved = true
+                        trackTwoFingers(e)
                         val fx = cursorX.toInt(); val fy = cursorY.toInt()
                         scrollAccX -= dx; scrollAccY -= dy
                         while (scrollAccY >= wheelStep) { wheel(c, fx, fy, WHEEL_DOWN); scrollAccY -= wheelStep }
@@ -439,7 +476,7 @@ class DesktopView(context: Context) : View(context) {
                 val quick = e.eventTime - tpDownTime < 250
                 when {
                     mode == Mode.DRAG -> { c.pointer(cursorX.toInt(), cursorY.toInt(), 0); lastTapTime = 0 }
-                    tpFingers >= 2 && !tpMoved && e.eventTime - tpDownTime < 400 -> {
+                    tpFingers >= 2 && isTwoFingerTap(e) -> {
                         performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK)
                         clickAtCursor(c, RIGHT)
                     }
@@ -447,7 +484,7 @@ class DesktopView(context: Context) : View(context) {
                         clickAtCursor(c, LEFT)
                         lastTapTime = e.eventTime
                     }
-                    mode == Mode.SCROLL && tpMoved -> {
+                    mode == Mode.SCROLL && twoMoved -> {
                         velocity?.computeCurrentVelocity(1000)
                         // Fling scrolls where the pointer is.
                         downX = cursorX * fbSx; downY = cursorY * fbSy - panY
